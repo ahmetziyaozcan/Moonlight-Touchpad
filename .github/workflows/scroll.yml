@@ -1,0 +1,244 @@
+name: Moonlight Scroll
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/scroll.yml'
+
+# Kişisel deneme sürümü. Depoya yazma izni veya kişisel erişim anahtarı gerekmez.
+permissions: {}
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GESTURE: aa5faafa2798218683c41db6d869224fef11277b
+      SPEED: ee230233cc98a5a8ecfe96518e227e932fee834e
+      KEYBOARD: e67bd943495b42d45a476c5774b6021cc8a024a5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Moonlight kaynaklarını getir
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git remote add origin https://github.com/moonlight-stream/moonlight-android.git
+          for pair in "1628:$GESTURE" "1629:$SPEED" "1651:$KEYBOARD"; do
+            pr=${pair%:*}
+            revision=${pair#*:}
+            git fetch --no-tags --depth=2 origin "$revision" ||
+              git fetch --no-tags --depth=50 origin "refs/pull/$pr/head"
+            git cat-file -e "$revision^{commit}"
+            git cat-file -e "$revision^"
+          done
+          git checkout --detach "$GESTURE^"
+          git submodule update --init --recursive
+
+      - name: Klavye, iki parmakla kaydırma ve hız ayarını birleştir
+        working-directory: source
+        run: |
+          set -euo pipefail
+          base=app/src/main/java/com/limelight
+          game=$base/Game.java
+          keys=$base/binding/input/KeyboardTranslator.java
+          git diff "$GESTURE^" "$GESTURE" -- "$game" "$base/binding/input/touchpad/" | git apply -
+          git diff "$KEYBOARD^" "$KEYBOARD" -- "$keys" | git apply -
+          git diff "$SPEED^" "$SPEED" -- "$base/binding/input/touchpad/" \
+            "$base/preferences/PreferenceConfiguration.java" app/src/main/res/values/strings.xml \
+            app/src/main/res/xml/preferences.xml | git apply -
+
+          # İki yama Game.java içinde aynı üç konuma yeni satırlar ekliyor.
+          # Önce parmak hareketini tanı, yalnız imleç hareketine hız ayarını uygula.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess
+          java = Path("app/src/main/java/com/limelight")
+          game = java / "Game.java"
+          speed = os.environ["SPEED"]
+          def read_at(ref):
+              return subprocess.check_output(["git", "show", ref + ":" + str(game)], text=True)
+          def once(s, a, b):
+              if s.count(a) != 1:
+                  raise RuntimeError("Beklenen tek konum bulunamadı: " + a)
+              return s.replace(a, b, 1)
+          # Hız yamasında yalnızca eklemeler var. Eklenen satırları jest kodunun
+          # ardından yerleştir ve iki yamanın da eksiksiz olduğunu doğrula.
+          data = game.read_text()
+          for anchor, extra in [
+              ("import com.limelight.binding.input.touchpad.CapturedTouchpadGestures;",
+               "import com.limelight.binding.input.touchpad.PointerSpeedScaler;"),
+              ("private CapturedTouchpadGestures touchpadGestures;",
+               "private PointerSpeedScaler touchpadSpeed;"),
+              ("touchpadGestures = new CapturedTouchpadGestures(conn);",
+               "touchpadSpeed = new PointerSpeedScaler(prefConfig.touchpadSpeedPercent);")
+          ]:
+              line = next(row for row in data.splitlines() if row.strip() == anchor)
+              data = once(data, line, line + "\n" + line[:len(line)-len(line.lstrip())] + extra)
+          delta = "short deltaY = (short)inputCaptureProvider.getRelativeAxisY(event);"
+          speed_source = read_at(speed)
+          start = speed_source.index(delta) + len(delta)
+          end = speed_source.index("if (deltaX != 0 || deltaY != 0)", start)
+          block = speed_source[start:end].rstrip()
+          if "touchpadSpeed.scaleY(deltaY)" not in block or len(block) > 1300:
+              raise RuntimeError("Hız ayarı kodu beklenen biçimde değil")
+          data = once(data, delta, delta + block)
+          for value in ("touchpadGestures.handleEvent(event)", "touchpadSpeed.scaleX(deltaX)",
+                        "touchpadSpeed.scaleY(deltaY)", "new PointerSpeedScaler("):
+              assert data.count(value) == 1, value
+          assert data.index("touchpadGestures.handleEvent(event)") < data.index("touchpadSpeed.scaleX(deltaX)")
+          game.write_text(data)
+          keys = (java / "binding/input/KeyboardTranslator.java").read_text()
+          assert "deviceKeyCode <= maxKeyCode" in keys and "deviceKeyCode >= deviceKeyCodeToQwertyKeyCode.length" in keys
+          for name in ("PointerSpeedScaler", "CapturedTouchpadGestures", "TouchpadGestureTracker"):
+              assert (java / ("binding/input/touchpad/" + name + ".java")).is_file()
+          # İki parmak hareketi için ham temaslar ve Android hareket olayları.
+          pad = java / "binding/input/touchpad/CapturedTouchpadGestures.java"
+          src = pad.read_text()
+          src = once(src, "event.getSource() != InputDevice.SOURCE_TOUCHPAD", "!event.isFromSource(InputDevice.SOURCE_TOUCHPAD)")
+          src = once(src, "TouchpadGestureTracker gestures = trackerFor(event);", """TouchpadGestureTracker gestures = trackerFor(event);
+                  trackWheel(event);""")
+          src = once(src, "return gestures.isMultiFingerGestureActive();",
+                     "return holdingPair || gestures.isMultiFingerGestureActive();")
+          src = once(src, "conn.sendMouseButtonDown(button);",
+                     "if (wheelMoved) return;\n        conn.sendMouseButtonDown(button);")
+          src = once(src, "conn.sendMouseHighResScroll(highResolutionUnits);",
+                     "// Dikey kaydırmayı yalnızca trackWheel gönderir.")
+          src = once(src, "private int trackedDeviceId = -1;", """private int trackedDeviceId = -1;
+              private boolean holdingPair, wheelMoved, blocked;
+              private float centerY, spanY, remainder, androidRemainder;
+              private boolean haveCenter;
+
+              // Android'in sınıflandırdığı hareketi oyun imlecine göndermeden önce yakala.
+              public boolean systemSwipe(MotionEvent e) {
+                  if (android.os.Build.VERSION.SDK_INT < 34 ||
+                          e.getClassification() != MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE ||
+                          e.getActionMasked() == MotionEvent.ACTION_SCROLL) return false;
+                  if (e.getActionMasked() == MotionEvent.ACTION_DOWN) androidRemainder = 0;
+                  if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                      float distance = e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE);
+                      for (int i = 0; i < e.getHistorySize(); i++) {
+                          distance += e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, i);
+                      }
+                      androidRemainder = sendSteps(androidRemainder - distance / 40f);
+                  }
+                  return true;
+              }
+
+              private float sendSteps(float ticks) {
+                  if (Float.isNaN(ticks) || Float.isInfinite(ticks)) return 0;
+                  int count = (int) ticks;
+                  if (count != 0) {
+                      conn.sendMouseHighResScroll((short) (120 * Math.max(-6, Math.min(6, count))));
+                  }
+                  return ticks - count;
+              }
+
+              private void trackWheel(MotionEvent e) {
+                  int action = e.getActionMasked();
+                  if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_CANCEL) {
+                      holdingPair = haveCenter = blocked = wheelMoved = false;
+                      remainder = 0;
+                      return;
+                  }
+                  if (action == MotionEvent.ACTION_UP) {
+                      holdingPair = haveCenter = false;
+                      return;
+                  }
+                  if (action == MotionEvent.ACTION_SCROLL) return;
+                  if (e.getPointerCount() > 2 || e.getButtonState() != 0) blocked = true;
+                  if (action == MotionEvent.ACTION_POINTER_UP) {
+                      haveCenter = false;
+                      return;
+                  }
+                  if (blocked || e.getPointerCount() != 2 ||
+                      (action != MotionEvent.ACTION_POINTER_DOWN && action != MotionEvent.ACTION_MOVE)) return;
+                  float y = (e.getY(0) + e.getY(1)) * 0.5f;
+                  if (!haveCenter) {
+                      holdingPair = haveCenter = true;
+                      centerY = y;
+                      spanY = verticalRangeOf(e);
+                      remainder = 0;
+                      if (action == MotionEvent.ACTION_POINTER_DOWN) return;
+                  }
+                  float dy = y - centerY;
+                  centerY = y;
+                  // Bazı klavyelerde mutlak konum sabit, hareket yalnız göreli eksende.
+                  float rel = e.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
+                  for (int i = 0; i < e.getHistorySize(); i++) {
+                      rel += e.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i);
+                  }
+                  float ticks = (dy != 0 && spanY > 0 && spanY < 16000)
+                          ? dy * 14f / spanY : (rel != 0 ? rel / 24f : dy / 40f);
+                  remainder += ticks;
+                  if (Math.abs(remainder) > 0.38f) wheelMoved = true;
+                  remainder = sendSteps(remainder);
+              }""")
+          pad.write_text(src)
+
+          # Gerekirse dokunmatik yüzeyi Android yönetsin. Bu ayar başlangıçta kapalı.
+          provider = java / "binding/input/capture/AndroidNativePointerCaptureProvider.java"
+          hook = "private boolean hasCaptureCompatibleInputDevice() {"
+          provider.write_text(once(provider.read_text(), hook, hook + """
+                  if (android.preference.PreferenceManager.getDefaultSharedPreferences(
+                          targetView.getContext()).getBoolean("pad_android_scroll", false)) return false;"""))
+          anchor = "boolean touchpadGestureInProgress ="
+          game.write_text(once(game.read_text(), anchor,
+              "if (touchpadGestures != null && touchpadGestures.systemSwipe(event)) return true;\n            " + anchor))
+          prefs = Path("app/src/main/res/xml/preferences.xml")
+          key = 'android:title="@string/title_seekbar_touchpad_speed" />'
+          prefs.write_text(once(prefs.read_text(), key, key + """
+                  <CheckBoxPreference
+                      android:key="pad_android_scroll"
+                      android:title="Android ile kaydırma"
+                      android:summary="İki parmak çalışmıyorsa açıp yeniden bağlan. Oyunlarda fare hareketi sınırlanabilir."
+                      android:defaultValue="false" />"""))
+          # Mevcut Moonlight ve Moonlight (Debug) kurulumlarını koru.
+          gradle = Path("app/build.gradle")
+          text = once(gradle.read_text(), 'applicationIdSuffix ".debug"', 'applicationIdSuffix ".touchpadscroll2"')
+          text = once(text, '"Moonlight (Debug)"', '"Moonlight Scroll"')
+          gradle.write_text(text)
+          PY
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android araçlarını hazırla
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk=$(awk -F'"' '/^[[:space:]]*ndkVersion / {print $2; exit}' app/build.gradle)
+          api=$(awk '/^[[:space:]]*compileSdk [0-9]/ {print $2; exit}' app/build.gradle)
+          [[ "$ndk" =~ ^[0-9.]+$ && "$api" =~ ^[0-9]+$ ]]
+          "$sdk" --list > "$RUNNER_TEMP/packages.txt"
+          platform="platforms;android-$api"
+          if awk '{print $1}' "$RUNNER_TEMP/packages.txt" | grep -Fx "$platform.0" >/dev/null; then
+            platform="$platform.0"
+          fi
+          "$sdk" "$platform" "build-tools;$api.0.0" "ndk;$ndk"
+
+      - name: Root gerektirmeyen APK oluştur ve imzasını doğrula
+        working-directory: source
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleNonRootDebug --no-daemon --stacktrace
+          apk=(app/build/outputs/apk/nonRoot/debug/*.apk)
+          [[ ${#apk[@]} -eq 1 && -s "${apk[0]}" ]]
+          bt=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          "$bt" verify "${apk[0]}"
+          details=$("${bt%/*}/aapt" dump badging "${apk[0]}")
+          grep -F "package: name='com.limelight.touchpadscroll2'" <<< "$details"
+          cp "${apk[0]}" ../Moonlight-Scroll.apk
+
+      - name: APK dosyasını indirilebilir yap
+        uses: actions/upload-artifact@v7
+        with:
+          path: Moonlight-Scroll.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
