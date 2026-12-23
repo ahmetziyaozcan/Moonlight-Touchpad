@@ -1,0 +1,143 @@
+name: Moonlight Touchpad
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/moonlight.yml'
+
+# Kişisel deneme sürümü. Depoya yazma izni veya kişisel erişim anahtarı gerekmez.
+permissions: {}
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GESTURE: aa5faafa2798218683c41db6d869224fef11277b
+      SPEED: ee230233cc98a5a8ecfe96518e227e932fee834e
+      KEYBOARD: e67bd943495b42d45a476c5774b6021cc8a024a5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Moonlight kaynaklarını getir
+        run: |
+          set -euo pipefail
+          git init -q source
+          cd source
+          git remote add origin https://github.com/moonlight-stream/moonlight-android.git
+          for pair in "1628:$GESTURE" "1629:$SPEED" "1651:$KEYBOARD"; do
+            pr=${pair%:*}
+            revision=${pair#*:}
+            git fetch --no-tags --depth=2 origin "$revision" ||
+              git fetch --no-tags --depth=50 origin "refs/pull/$pr/head"
+            git cat-file -e "$revision^{commit}"
+            git cat-file -e "$revision^"
+          done
+          git checkout --detach "$GESTURE^"
+          git submodule update --init --recursive
+
+      - name: Klavye, iki parmakla kaydırma ve hız ayarını birleştir
+        working-directory: source
+        run: |
+          set -euo pipefail
+          base=app/src/main/java/com/limelight
+          game=$base/Game.java
+          keys=$base/binding/input/KeyboardTranslator.java
+          git diff "$GESTURE^" "$GESTURE" -- "$game" "$base/binding/input/touchpad/" | git apply -
+          git diff "$KEYBOARD^" "$KEYBOARD" -- "$keys" | git apply -
+          git diff "$SPEED^" "$SPEED" -- "$base/binding/input/touchpad/" \
+            "$base/preferences/PreferenceConfiguration.java" app/src/main/res/values/strings.xml \
+            app/src/main/res/xml/preferences.xml | git apply -
+
+          # İki yama Game.java içinde aynı üç konuma yeni satırlar ekliyor.
+          # Önce parmak hareketini tanı, yalnız imleç hareketine hız ayarını uygula.
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess
+          java = Path("app/src/main/java/com/limelight")
+          game = java / "Game.java"
+          speed = os.environ["SPEED"]
+          def read_at(ref):
+              return subprocess.check_output(["git", "show", ref + ":" + str(game)], text=True)
+          def once(s, a, b):
+              if s.count(a) != 1:
+                  raise RuntimeError("Beklenen tek konum bulunamadı: " + a)
+              return s.replace(a, b, 1)
+          # Hız yamasında yalnızca eklemeler var. Eklenen satırları jest kodunun
+          # ardından yerleştir ve iki yamanın da eksiksiz olduğunu doğrula.
+          data = game.read_text()
+          for anchor, extra in [
+              ("import com.limelight.binding.input.touchpad.CapturedTouchpadGestures;",
+               "import com.limelight.binding.input.touchpad.PointerSpeedScaler;"),
+              ("private CapturedTouchpadGestures touchpadGestures;",
+               "private PointerSpeedScaler touchpadSpeed;"),
+              ("touchpadGestures = new CapturedTouchpadGestures(conn);",
+               "touchpadSpeed = new PointerSpeedScaler(prefConfig.touchpadSpeedPercent);")
+          ]:
+              line = next(row for row in data.splitlines() if row.strip() == anchor)
+              data = once(data, line, line + "\n" + line[:len(line)-len(line.lstrip())] + extra)
+          delta = "short deltaY = (short)inputCaptureProvider.getRelativeAxisY(event);"
+          speed_source = read_at(speed)
+          start = speed_source.index(delta) + len(delta)
+          end = speed_source.index("if (deltaX != 0 || deltaY != 0)", start)
+          block = speed_source[start:end].rstrip()
+          if "touchpadSpeed.scaleY(deltaY)" not in block or len(block) > 1300:
+              raise RuntimeError("Hız ayarı kodu beklenen biçimde değil")
+          data = once(data, delta, delta + block)
+          for value in ("touchpadGestures.handleEvent(event)", "touchpadSpeed.scaleX(deltaX)",
+                        "touchpadSpeed.scaleY(deltaY)", "new PointerSpeedScaler("):
+              assert data.count(value) == 1, value
+          assert data.index("touchpadGestures.handleEvent(event)") < data.index("touchpadSpeed.scaleX(deltaX)")
+          game.write_text(data)
+          keys = (java / "binding/input/KeyboardTranslator.java").read_text()
+          assert "deviceKeyCode <= maxKeyCode" in keys and "deviceKeyCode >= deviceKeyCodeToQwertyKeyCode.length" in keys
+          for name in ("PointerSpeedScaler", "CapturedTouchpadGestures", "TouchpadGestureTracker"):
+              assert (java / ("binding/input/touchpad/" + name + ".java")).is_file()
+          # Mevcut Moonlight ve Moonlight (Debug) kurulumlarını koru.
+          gradle = Path("app/build.gradle")
+          text = once(gradle.read_text(), 'applicationIdSuffix ".debug"', 'applicationIdSuffix ".touchpadtest"')
+          text = once(text, '"Moonlight (Debug)"', '"Moonlight Touchpad"')
+          gradle.write_text(text)
+          PY
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Android araçlarını hazırla
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          ndk=$(awk -F'"' '/^[[:space:]]*ndkVersion / {print $2; exit}' app/build.gradle)
+          api=$(awk '/^[[:space:]]*compileSdk [0-9]/ {print $2; exit}' app/build.gradle)
+          [[ "$ndk" =~ ^[0-9.]+$ && "$api" =~ ^[0-9]+$ ]]
+          "$sdk" --list > "$RUNNER_TEMP/packages.txt"
+          platform="platforms;android-$api"
+          if awk '{print $1}' "$RUNNER_TEMP/packages.txt" | grep -Fx "$platform.0" >/dev/null; then
+            platform="$platform.0"
+          fi
+          "$sdk" "$platform" "build-tools;$api.0.0" "ndk;$ndk"
+
+      - name: Root gerektirmeyen APK oluştur ve imzasını doğrula
+        working-directory: source
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleNonRootDebug --no-daemon --stacktrace
+          apk=(app/build/outputs/apk/nonRoot/debug/*.apk)
+          [[ ${#apk[@]} -eq 1 && -s "${apk[0]}" ]]
+          bt=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          "$bt" verify "${apk[0]}"
+          details=$("${bt%/*}/aapt" dump badging "${apk[0]}")
+          grep -F "package: name='com.limelight.touchpadtest'" <<< "$details"
+          cp "${apk[0]}" ../Moonlight-Touchpad.apk
+
+      - name: APK dosyasını indirilebilir yap
+        uses: actions/upload-artifact@v7
+        with:
+          path: Moonlight-Touchpad.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
